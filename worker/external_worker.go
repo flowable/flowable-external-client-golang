@@ -7,16 +7,28 @@ import (
 )
 
 // ExternalWorker is the worker handler function used by the Flowable subscriber.
+//
+// When SubscribeOptions.Concurrency is greater than 1 this function is called
+// from several goroutines at the same time, so a handler must be safe for
+// concurrent use. This one is: every value it touches is created inside the
+// call. If your handler reaches out to shared state, guard it yourself.
+//
+// Returning an error is not how failures are reported: return HandlerFail (or
+// HandlerBPMNError / HandlerCMMNTerminate) instead. If the handler panics, the
+// library recovers, fails the job and carries on with the next one, so a single
+// bad job cannot bring the worker down.
 func ExternalWorker(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
 	// Initialize the response object
 	res := &flowable.HandlerResult{
 		Status:    flowable.HandlerSuccess,
-		WorkerId:  "",
 		Variables: []flowable.HandlerVariable{},
 		ErrorCode: "",
 	}
 
-	// Either Acquire_jobs or the job itself could not be parsed
+	// status is the HTTP status of the acquire call that produced this job, so
+	// it is normally 2xx. An acquire that fails outright is logged and retried
+	// by the subscriber without reaching the handler; this guard only catches
+	// the unusual case of a non-success status that still carried a job.
 	if status >= 400 {
 		res.ErrorCode = strconv.Itoa(status)
 		res.Status = flowable.HandlerFail

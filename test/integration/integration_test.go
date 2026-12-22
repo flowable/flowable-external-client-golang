@@ -324,7 +324,7 @@ func TestSubscribeComplete(t *testing.T) {
 	done := make(chan struct{}, 1)
 	var handled int32
 
-	acquireReq := flowable.AcquireRequest{
+	opts := flowable.SubscribeOptions{
 		Topic:           "myTopic",
 		LockDuration:    "PT10S",
 		NumberOfTasks:   10,
@@ -332,10 +332,11 @@ func TestSubscribeComplete(t *testing.T) {
 		WorkerId:        workerID,
 		ScopeType:       "bpmn",
 		URL:             baseURL,
-		Interval:        1 * time.Second,
+		PollingInterval: 1 * time.Second,
+		ShutdownTimeout: 15 * time.Second,
 	}
 
-	go flowable.Subscribe(acquireReq, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+	sub := flowable.SubscribeWithOptions(opts, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
 		// Check if this job belongs to our process instance
 		var jobData map[string]interface{}
 		if json.Unmarshal([]byte(body), &jobData) == nil {
@@ -355,6 +356,8 @@ func TestSubscribeComplete(t *testing.T) {
 			},
 		}
 	})
+	// Safety net for the timeout path below; Unsubscribe is idempotent.
+	defer func() { _ = sub.Unsubscribe() }()
 
 	select {
 	case <-done:
@@ -362,8 +365,11 @@ func TestSubscribeComplete(t *testing.T) {
 		t.Fatal("timeout waiting for subscribe handler")
 	}
 
-	// Wait for handle_worker_response to complete the REST call
-	time.Sleep(2 * time.Second)
+	// Unsubscribe returns only once the consumer has finished the job it was
+	// processing and posted the result, so no sleep is needed here.
+	if err := sub.Unsubscribe(); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
 
 	// Verify process completed
 	activityIDs := executedActivityIDs(t, processInstanceID)
@@ -393,7 +399,7 @@ func TestSubscribeBPMNError(t *testing.T) {
 	done := make(chan struct{}, 1)
 	var handled int32
 
-	acquireReq := flowable.AcquireRequest{
+	opts := flowable.SubscribeOptions{
 		Topic:           "myTopic",
 		LockDuration:    "PT10S",
 		NumberOfTasks:   10,
@@ -401,10 +407,11 @@ func TestSubscribeBPMNError(t *testing.T) {
 		WorkerId:        workerID,
 		ScopeType:       "bpmn",
 		URL:             baseURL,
-		Interval:        1 * time.Second,
+		PollingInterval: 1 * time.Second,
+		ShutdownTimeout: 15 * time.Second,
 	}
 
-	go flowable.Subscribe(acquireReq, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+	sub := flowable.SubscribeWithOptions(opts, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
 		var jobData map[string]interface{}
 		if json.Unmarshal([]byte(body), &jobData) == nil {
 			pid, _ := jobData["processInstanceId"].(string)
@@ -423,6 +430,8 @@ func TestSubscribeBPMNError(t *testing.T) {
 			},
 		}
 	})
+	// Safety net for the timeout path below; Unsubscribe is idempotent.
+	defer func() { _ = sub.Unsubscribe() }()
 
 	select {
 	case <-done:
@@ -430,7 +439,11 @@ func TestSubscribeBPMNError(t *testing.T) {
 		t.Fatal("timeout waiting for subscribe handler")
 	}
 
-	time.Sleep(2 * time.Second)
+	// Unsubscribe returns only once the consumer has finished the job it was
+	// processing and posted the result, so no sleep is needed here.
+	if err := sub.Unsubscribe(); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
 
 	// Verify variable
 	variable := getProcessVariable(t, processInstanceID, "testVar")
@@ -462,7 +475,7 @@ func TestSubscribeCMMNTerminate(t *testing.T) {
 	done := make(chan struct{}, 1)
 	var handled int32
 
-	acquireReq := flowable.AcquireRequest{
+	opts := flowable.SubscribeOptions{
 		Topic:           "cmmnTopic",
 		LockDuration:    "PT10S",
 		NumberOfTasks:   10,
@@ -470,10 +483,11 @@ func TestSubscribeCMMNTerminate(t *testing.T) {
 		WorkerId:        workerID,
 		ScopeType:       "cmmn",
 		URL:             baseURL,
-		Interval:        1 * time.Second,
+		PollingInterval: 1 * time.Second,
+		ShutdownTimeout: 15 * time.Second,
 	}
 
-	go flowable.Subscribe(acquireReq, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+	sub := flowable.SubscribeWithOptions(opts, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
 		var jobData map[string]interface{}
 		if json.Unmarshal([]byte(body), &jobData) == nil {
 			sid, _ := jobData["scopeId"].(string)
@@ -491,6 +505,8 @@ func TestSubscribeCMMNTerminate(t *testing.T) {
 			},
 		}
 	})
+	// Safety net for the timeout path below; Unsubscribe is idempotent.
+	defer func() { _ = sub.Unsubscribe() }()
 
 	select {
 	case <-done:
@@ -498,7 +514,11 @@ func TestSubscribeCMMNTerminate(t *testing.T) {
 		t.Fatal("timeout waiting for subscribe handler")
 	}
 
-	time.Sleep(2 * time.Second)
+	// Unsubscribe returns only once the consumer has finished the job it was
+	// processing and posted the result, so no sleep is needed here.
+	if err := sub.Unsubscribe(); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
 
 	// Verify variable
 	variable := getCaseVariable(t, caseInstanceID, "testVar")
