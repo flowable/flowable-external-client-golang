@@ -56,7 +56,7 @@ func setupVCR(t *testing.T) {
 
 	t.Cleanup(func() {
 		rec.Stop()
-		flowable.SetHTTPClient(&http.Client{})
+		flowable.SetHTTPClient(flowable.NewDefaultHTTPClient())
 		testHTTPClient = http.DefaultClient
 	})
 }
