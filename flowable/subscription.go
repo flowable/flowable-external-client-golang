@@ -57,6 +57,15 @@ type SubscribeOptions struct {
 const (
 	defaultPollingInterval = 30 * time.Second
 	defaultShutdownTimeout = 30 * time.Second
+	// The engine rejects an acquire without one ("lockDuration is required"),
+	// so a caller who leaves it out would otherwise poll into a 400 for ever.
+	// Matches the Java client's default.
+	defaultLockDuration = "PT5M"
+	// Asking for zero is not a smaller request, it is no request: the engine
+	// hands back nothing and says nothing, so a caller who left this out would
+	// see a worker that polls for ever and never picks anything up. Matches the
+	// Java client's default.
+	defaultNumberOfRetries = 5
 )
 
 // withDefaults returns a copy of the options with unset values filled in.
@@ -66,6 +75,12 @@ func (o SubscribeOptions) withDefaults() SubscribeOptions {
 	}
 	if o.NumberOfTasks < 1 {
 		o.NumberOfTasks = 1
+	}
+	if o.LockDuration == "" {
+		o.LockDuration = defaultLockDuration
+	}
+	if o.NumberOfRetries < 1 {
+		o.NumberOfRetries = defaultNumberOfRetries
 	}
 	if o.PollingInterval <= 0 {
 		o.PollingInterval = defaultPollingInterval
@@ -112,6 +127,13 @@ type Subscription struct {
 	finished chan struct{}
 	wg       sync.WaitGroup
 	stopOnce sync.Once
+
+	// mu guards drainUntil, which both Stop and Unsubscribe change and every
+	// consumer reads.
+	mu sync.Mutex
+	// drainUntil is how long a stopping consumer may keep working through a
+	// batch it already holds. The zero time means stop at the next job.
+	drainUntil time.Time
 }
 
 // SubscribeWithOptions starts opts.Concurrency consumers and returns
@@ -168,7 +190,21 @@ func Subscribe(acquireReq AcquireRequest, handler ResponseHandler) {
 //
 // It is safe to call more than once, and from any goroutine.
 func (s *Subscription) Stop() {
+	s.mu.Lock()
+	// Something that stops a draining worker, such as the engine refusing to
+	// talk to it, is a reason to put the batch down rather than keep going.
+	s.drainUntil = time.Time{}
+	s.mu.Unlock()
 	s.stopOnce.Do(func() { close(s.stopping) })
+}
+
+// mayKeepDrainining reports whether a stopping consumer may still start the
+// next job in the batch it already holds.
+func (s *Subscription) mayKeepDraining() bool {
+	s.mu.Lock()
+	until := s.drainUntil
+	s.mu.Unlock()
+	return !until.IsZero() && time.Now().Before(until)
 }
 
 // Done returns a channel that is closed once every consumer has returned, which
@@ -193,7 +229,17 @@ func (s *Subscription) Done() <-chan struct{} {
 // not return until the HTTP client's timeout elapses; size ShutdownTimeout
 // above that timeout, not just above the slowest handler.
 func (s *Subscription) Unsubscribe() error {
-	s.Stop()
+	// Rather than abandoning the batch they already hold, let consumers work
+	// through it for as long as this is prepared to wait. Whatever is left is
+	// locked until it expires, so spending the budget here avoids that where it
+	// can. Set before stopping, so a consumer cannot see the stop without it.
+	s.mu.Lock()
+	if !s.stopped() {
+		s.drainUntil = time.Now().Add(s.opts.ShutdownTimeout)
+	}
+	s.mu.Unlock()
+
+	s.stopOnce.Do(func() { close(s.stopping) })
 
 	select {
 	case <-s.finished:
@@ -287,10 +333,11 @@ func (s *Subscription) consume(index int) {
 		}
 
 		for _, job := range jobs {
-			// Stop between jobs rather than mid-job. Any jobs left in this batch
-			// stay locked until LockDuration expires, after which the engine
-			// hands them to another worker.
-			if s.stopped() {
+			// Stop between jobs rather than mid-job, but keep working through a
+			// batch already in hand while Unsubscribe is still prepared to wait.
+			// Anything not reached stays locked until LockDuration expires,
+			// after which the engine hands it to another worker.
+			if s.stopped() && !s.mayKeepDraining() {
 				return
 			}
 			s.invokeJob(workerId, job, status)
@@ -328,7 +375,20 @@ func (s *Subscription) invokeJob(workerId string, job interface{}, status int) {
 	}()
 
 	resStatus, resObj := s.handler(status, string(jobBytes))
-	s.report(workerId, handle_worker_response(s.opts.URL, workerId, jobId, resStatus, resObj))
+	if err := handle_worker_response(s.opts.URL, workerId, jobId, resStatus, resObj); err != nil {
+		s.report(workerId, err)
+		// Nothing to fail if the job carried no id: that failure would be the
+		// same one again.
+		if jobId != "" && shouldFailJob(err) {
+			// The job is still ours and this result will fail the same way every
+			// time, so fail it rather than letting the lock expire and the same
+			// job come back for ever without ever using a retry.
+			s.report(workerId, handle_worker_response(s.opts.URL, workerId, jobId, HandlerFail, &HandlerResult{
+				WorkerId:  workerId,
+				ErrorCode: "resultRejected",
+			}))
+		}
+	}
 }
 
 // extractJobId pulls the job id out of an acquired job, if present.

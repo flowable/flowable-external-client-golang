@@ -34,6 +34,13 @@ type WorkerError struct {
 	// Err is the underlying error, if the failure was not an HTTP status.
 	Err error
 
+	// Sent reports whether the request reached the point of being sent. When it
+	// is false nothing left this client, so the job is untouched and still ours:
+	// the result can be reported as a failure rather than left to its lock
+	// expiring. Taken from where the failure happened, not guessed from the
+	// error.
+	Sent bool
+
 	// Unknown is set when a result was sent but the engine's handling of it
 	// cannot be determined, so the job may or may not still be locked. Check its
 	// state before compensating: treating it as rejected risks acting twice on

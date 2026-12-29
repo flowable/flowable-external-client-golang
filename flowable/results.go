@@ -78,7 +78,7 @@ func postResult(baseURL string, operation string, jobId string, res *HandlerResu
 	if err != nil {
 		// The request did not complete, so whether the engine applied the result
 		// is unknown: it may have been received with only the response lost.
-		return &WorkerError{Operation: operation, JobId: jobId, Err: err, Unknown: true}
+		return &WorkerError{Operation: operation, JobId: jobId, Err: err, Sent: true, Unknown: true}
 	}
 	if status < 200 || status > 299 {
 		// A 5xx says the engine failed, not that it refused: it may have applied
@@ -89,6 +89,7 @@ func postResult(baseURL string, operation string, jobId string, res *HandlerResu
 			JobId:     jobId,
 			Status:    status,
 			Body:      summarize(body),
+			Sent:      true,
 			Unknown:   status >= 500,
 		}
 	}
@@ -97,4 +98,24 @@ func postResult(baseURL string, operation string, jobId string, res *HandlerResu
 		log.Printf("%s: job %s accepted (status=%d)", operation, jobId, status)
 	}
 	return nil
+}
+
+// shouldFailJob reports whether a failed result post is worth reporting to the
+// engine as a failure of the job.
+//
+// Only when the result definitely was not applied and the job is still ours: a
+// 400, where the engine read the result and refused its content, or a failure
+// before anything was sent. Both repeat identically on every redelivery, so
+// without this the lock simply expires, the same job comes back, and that
+// continues for ever without a retry ever being used.
+//
+// Not for a 401, 403, 404 or 409, where failing the job would be refused for the
+// same reason, and not for a 5xx or a request that did not complete, where the
+// engine may have applied the result already.
+func shouldFailJob(err error) bool {
+	var workerErr *WorkerError
+	if !errors.As(err, &workerErr) {
+		return false
+	}
+	return workerErr.Status == 400 || !workerErr.Sent
 }
