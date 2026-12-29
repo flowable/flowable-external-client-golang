@@ -142,6 +142,23 @@ consumer to finish, including the one running the callback, so it would stall un
 `ShutdownTimeout` elapsed and then report a failure that had not happened. `Stop`
 signals and returns immediately.
 
+### Failing a job
+
+Returning `HandlerFail` with only an `ErrorCode` leaves the job with no reason
+attached: the engine ignores an error code on a failure, so whoever looks at the
+job later sees an empty exception message. Give it the reason instead:
+
+```go
+return flowable.HandlerFail, &flowable.HandlerResult{
+	ErrorMessage: "order service unreachable",
+	ErrorDetails: "dial tcp: i/o timeout",
+	Retries:      &retries,   // optional: how many attempts are left
+	RetryTimeout: "PT5M",     // optional: how long before the next one
+}
+```
+
+`ErrorCode` is for `HandlerBPMNError`, where it names the BPMN error to throw.
+
 A result the engine will never accept is failed rather than left alone: a 400,
 where it read the result and refused its content, or a failure before anything
 was sent. Both repeat identically on every redelivery, so without that the lock
@@ -204,6 +221,12 @@ whatever supervises the process.
 By default the package uses a client with a 30 second timeout and a connection pool
 sized for up to 32 concurrent consumers. If you run a higher `Concurrency`, supply
 your own client with `flowable.SetHTTPClient(...)`.
+
+These settings, along with the credentials and headers, are **package-wide**
+rather than per subscription. `URL` sits in `SubscribeOptions`, but the
+credentials used against it do not, so a process talks to one engine as one
+identity — which is what a worker normally is. Pointing two subscriptions at
+different engines will not give them different credentials.
 
 Call the `Set*` configuration functions before starting a subscription. They are
 guarded internally, but assigning the exported package variables directly while

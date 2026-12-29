@@ -80,7 +80,9 @@ func postResult(baseURL string, operation string, jobId string, res *HandlerResu
 		// is unknown: it may have been received with only the response lost.
 		return &WorkerError{Operation: operation, JobId: jobId, Err: err, Sent: true, Unknown: true}
 	}
-	if status < 200 || status > 299 {
+	// Exactly 204, as the Java and Python clients require: anything else is not
+	// what this endpoint returns, and treating it as success would hide it.
+	if status != 204 {
 		// A 5xx says the engine failed, not that it refused: it may have applied
 		// the result and then failed on the way back, so the outcome is unknown.
 		// A 4xx is the engine declining the request before acting on it.

@@ -228,3 +228,76 @@ func externalJobForInstance(t *testing.T, processInstanceID string) map[string]i
 	}
 	return nil
 }
+
+// TestDeliberateFailureRecordsItsReason checks what Flowable is actually left
+// with when a handler fails a job on purpose. Sending only an error code leaves
+// the job with no exception message at all, so whoever looks at it later has
+// nothing to go on.
+func TestDeliberateFailureRecordsItsReason(t *testing.T) {
+	if os.Getenv("FLOWABLE_LIVE") == "" {
+		t.Skip("set FLOWABLE_LIVE=1 (and FLOWABLE_URL if not the default) to run against a live engine")
+	}
+
+	deploymentID := deployProcess(t, "externalWorkerProcess.bpmn")
+	defer deleteDeployment(t, deploymentID)
+	defID := getProcessDefinitionID(t, deploymentID)
+	processInstanceID := startProcess(t, defID)
+	defer terminateProcess(t, processInstanceID)
+
+	handled := make(chan struct{})
+	var once sync.Once
+	retries := 1
+
+	sub := flowable.SubscribeWithOptions(flowable.SubscribeOptions{
+		URL: baseURL, Topic: "myTopic", ScopeType: "bpmn",
+		WorkerId: "live-failure-worker", LockDuration: "PT5M",
+		NumberOfTasks: 1, NumberOfRetries: 5,
+		PollingInterval: 500 * time.Millisecond, ShutdownTimeout: 30 * time.Second,
+	}, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+		var job struct {
+			ProcessInstanceId string `json:"processInstanceId"`
+		}
+		_ = json.Unmarshal([]byte(body), &job)
+		if job.ProcessInstanceId != processInstanceID {
+			return flowable.HandlerSuccess, nil
+		}
+		once.Do(func() { close(handled) })
+		return flowable.HandlerFail, &flowable.HandlerResult{
+			ErrorMessage: "order service unreachable",
+			ErrorDetails: "dial tcp: i/o timeout",
+			Retries:      &retries,
+		}
+	})
+	defer func() { _ = sub.Unsubscribe() }()
+
+	select {
+	case <-handled:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the job was never handled")
+	}
+	_ = sub.Unsubscribe()
+
+	var job map[string]interface{}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		job = externalJobForInstance(t, processInstanceID)
+		if job != nil {
+			if msg, _ := job["exceptionMessage"].(string); msg != "" {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if job == nil {
+		t.Fatal("the job disappeared")
+	}
+
+	if msg, _ := job["exceptionMessage"].(string); msg != "order service unreachable" {
+		t.Errorf("exceptionMessage = %q, want the reason the handler gave", msg)
+	}
+	if got, _ := job["retries"].(float64); got != 1 {
+		t.Errorf("retries = %.0f, want 1: the handler asked for that many", got)
+	}
+	t.Logf("deliberate failure -> exceptionMessage=%q retries=%v",
+		job["exceptionMessage"], job["retries"])
+}

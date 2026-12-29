@@ -12,7 +12,14 @@ import (
 // SubscribeOptions configures a subscription. It separates the runtime concerns
 // (concurrency, polling, shutdown) from the acquire request wire format.
 type SubscribeOptions struct {
-	// Connection settings
+	// Connection settings.
+	//
+	// URL is per subscription, but the credentials, headers and HTTP client it
+	// uses are not: those are package-wide, set with SetAuth, SetBearerToken,
+	// SetDefaultHeader and SetHTTPClient. A process therefore talks to one
+	// engine as one identity, which is what a worker normally is. Pointing two
+	// subscriptions at different engines will not give them different
+	// credentials.
 	URL      string
 	WorkerId string
 
@@ -128,9 +135,13 @@ type Subscription struct {
 	wg       sync.WaitGroup
 	stopOnce sync.Once
 
-	// mu guards drainUntil, which both Stop and Unsubscribe change and every
-	// consumer reads.
+	// mu guards drainUntil and stopRequested, which Stop and Unsubscribe both
+	// change and must change together: clearing the drain and recording the
+	// stop in separate steps lets a concurrent Unsubscribe put the drain back.
 	mu sync.Mutex
+	// stopRequested mirrors the stopping channel, so the decision in
+	// Unsubscribe is made under the same lock that Stop holds.
+	stopRequested bool
 	// drainUntil is how long a stopping consumer may keep working through a
 	// batch it already holds. The zero time means stop at the next job.
 	drainUntil time.Time
@@ -191,10 +202,11 @@ func Subscribe(acquireReq AcquireRequest, handler ResponseHandler) {
 // It is safe to call more than once, and from any goroutine.
 func (s *Subscription) Stop() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	// Something that stops a draining worker, such as the engine refusing to
 	// talk to it, is a reason to put the batch down rather than keep going.
 	s.drainUntil = time.Time{}
-	s.mu.Unlock()
+	s.stopRequested = true
 	s.stopOnce.Do(func() { close(s.stopping) })
 }
 
@@ -234,12 +246,12 @@ func (s *Subscription) Unsubscribe() error {
 	// locked until it expires, so spending the budget here avoids that where it
 	// can. Set before stopping, so a consumer cannot see the stop without it.
 	s.mu.Lock()
-	if !s.stopped() {
+	if !s.stopRequested {
 		s.drainUntil = time.Now().Add(s.opts.ShutdownTimeout)
 	}
-	s.mu.Unlock()
-
+	s.stopRequested = true
 	s.stopOnce.Do(func() { close(s.stopping) })
+	s.mu.Unlock()
 
 	select {
 	case <-s.finished:
