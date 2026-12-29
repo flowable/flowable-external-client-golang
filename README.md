@@ -60,6 +60,11 @@ sub := flowable.SubscribeWithOptions(opts, worker.ExternalWorker)
 `SubscribeWithOptions` returns immediately; the consumers run in the background
 until you call `sub.Unsubscribe()`.
 
+`LockDuration` and `NumberOfRetries` default to `PT5M` and `5` if left unset. Both
+matter: the engine rejects an acquire with no lock duration, and asking for zero
+retries is not a smaller request but no request — it returns nothing and reports
+nothing, so a worker would simply look idle.
+
 ### Concurrency And Polling
 
 `Concurrency` is the number of independent consumers. Each one polls the engine
@@ -88,9 +93,18 @@ are currently processing, so results are reported rather than abandoned. It retu
 an error if they do not finish within `ShutdownTimeout`, and is safe to call more
 than once.
 
-Consumers stop between jobs, not mid-job. Any jobs left unprocessed in an acquired
-batch stay locked until `LockDuration` expires, after which the engine hands them to
+`Unsubscribe` spends its `ShutdownTimeout` finishing a batch a consumer already
+holds rather than abandoning it. Whatever is left when the budget runs out stays
+locked until `LockDuration` expires, and the engine then hands those jobs to
 another worker.
+
+`Stop` has no budget: consumers finish the job they are on and return, leaving the
+rest of the batch locked. It also cancels a drain already under way, since whatever
+made a caller stop mid-drain — the engine refusing to talk to it, say — is a reason
+to put the batch down rather than keep working through it.
+
+Consumers stop between jobs, never mid-job, so a result is always reported for a
+job that was started.
 
 An HTTP request already in flight is not cancelled either. A consumer waiting on an
 unresponsive engine only returns once the HTTP client's timeout elapses, so the real
@@ -127,6 +141,31 @@ been assigned, so capturing it would be a race.
 consumer to finish, including the one running the callback, so it would stall until
 `ShutdownTimeout` elapsed and then report a failure that had not happened. `Stop`
 signals and returns immediately.
+
+### Failing a job
+
+Returning `HandlerFail` with only an `ErrorCode` leaves the job with no reason
+attached: the engine ignores an error code on a failure, so whoever looks at the
+job later sees an empty exception message. Give it the reason instead:
+
+```go
+return flowable.HandlerFail, &flowable.HandlerResult{
+	ErrorMessage: "order service unreachable",
+	ErrorDetails: "dial tcp: i/o timeout",
+	Retries:      &retries,   // optional: how many attempts are left
+	RetryTimeout: "PT5M",     // optional: how long before the next one
+}
+```
+
+`ErrorCode` is for `HandlerBPMNError`, where it names the BPMN error to throw.
+
+A result the engine will never accept is failed rather than left alone: a 400,
+where it read the result and refused its content, or a failure before anything
+was sent. Both repeat identically on every redelivery, so without that the lock
+simply expires, the same job comes back, and that continues for ever without a
+retry being used. Nothing else is failed — a 401, 403, 404 or 409 would be
+refused for the same reason, and a 5xx or a request that did not complete may
+have been applied already.
 
 A refused result is the one worth watching, and `e.Unknown` says how to treat it:
 
@@ -182,6 +221,12 @@ whatever supervises the process.
 By default the package uses a client with a 30 second timeout and a connection pool
 sized for up to 32 concurrent consumers. If you run a higher `Concurrency`, supply
 your own client with `flowable.SetHTTPClient(...)`.
+
+These settings, along with the credentials and headers, are **package-wide**
+rather than per subscription. `URL` sits in `SubscribeOptions`, but the
+credentials used against it do not, so a process talks to one engine as one
+identity — which is what a worker normally is. Pointing two subscriptions at
+different engines will not give them different credentials.
 
 Call the `Set*` configuration functions before starting a subscription. They are
 guarded internally, but assigning the exported package variables directly while

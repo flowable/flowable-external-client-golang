@@ -28,7 +28,24 @@ type HandlerResult struct {
 	// set by a handler is ignored, because it has to match the lock owner.
 	WorkerId  string            `json:"workerId,omitempty"`
 	Variables []HandlerVariable `json:"variables"`
-	ErrorCode string            `json:"errorCode,omitempty"`
+	// ErrorCode names the BPMN error to throw, for HandlerBPMNError.
+	ErrorCode string `json:"errorCode,omitempty"`
+
+	// The rest apply to HandlerFail. Without them a deliberate failure reaches
+	// Flowable with no reason attached: the engine ignores ErrorCode on a
+	// failure, so whoever looks at the job later sees nothing.
+	//
+	// ErrorMessage becomes the job's exception message.
+	ErrorMessage string `json:"errorMessage,omitempty"`
+	// ErrorDetails carries the longer explanation, such as a stack trace.
+	ErrorDetails string `json:"errorDetails,omitempty"`
+	// Retries sets how many attempts the job has left, rather than letting the
+	// engine take one away. Zero means give up now; leave it nil for the
+	// default behaviour.
+	Retries *int `json:"retries,omitempty"`
+	// RetryTimeout is how long to wait before the job may be tried again, as an
+	// ISO-8601 duration such as "PT5M".
+	RetryTimeout string `json:"retryTimeout,omitempty"`
 }
 
 // Callback function type. The handler returns a HandlerStatus and an optional structured result.

@@ -50,8 +50,8 @@ func Acquire_jobs(reqBody AcquireRequest) (jobs []interface{}, body string, stat
 
 	// Check the status before decoding. Otherwise an auth failure or an engine
 	// error surfaces only as a JSON decoding error, with neither the status nor
-	// the body to diagnose it from.
-	if status < 200 || status > 299 {
+	// the body to diagnose it from. Exactly 200, as the other clients require.
+	if status != 200 {
 		return nil, string(bodyBytes), status, &WorkerError{
 			Operation: OperationAcquire,
 			Status:    status,

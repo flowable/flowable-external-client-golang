@@ -119,3 +119,185 @@ func TestConcurrencySmoke(t *testing.T) {
 	t.Logf("%d jobs, concurrency=%d, %s handler: elapsed %s (sequential ~%s), max in flight %d, shutdown %s",
 		jobCount, concurrency, handlerTime, elapsed.Round(10*time.Millisecond), sequential, maxFlight, shutdown.Round(10*time.Millisecond))
 }
+
+// TestRejectedResultUsesUpARetry is why a refused result is failed rather than
+// left alone: a callback sending an unusable variable is refused with a 400
+// every time, so unless the job is failed its lock simply expires and the same
+// job comes back with its retries untouched, for ever.
+func TestRejectedResultUsesUpARetry(t *testing.T) {
+	if os.Getenv("FLOWABLE_LIVE") == "" {
+		t.Skip("set FLOWABLE_LIVE=1 (and FLOWABLE_URL if not the default) to run against a live engine")
+	}
+
+	deploymentID := deployProcess(t, "externalWorkerProcess.bpmn")
+	defer deleteDeployment(t, deploymentID)
+	defID := getProcessDefinitionID(t, deploymentID)
+	processInstanceID := startProcess(t, defID)
+	var (
+		mu       sync.Mutex
+		reported []flowable.WorkerError
+		handled  = make(chan struct{})
+		once     sync.Once
+	)
+
+	sub := flowable.SubscribeWithOptions(flowable.SubscribeOptions{
+		URL: baseURL, Topic: "myTopic", ScopeType: "bpmn",
+		WorkerId: "live-retry-worker", LockDuration: "PT5M",
+		PollingInterval: 500 * time.Millisecond, ShutdownTimeout: 30 * time.Second,
+		OnError: func(_ *flowable.Subscription, e flowable.WorkerError) {
+			mu.Lock()
+			reported = append(reported, e)
+			mu.Unlock()
+		},
+	}, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+		var job struct {
+			ProcessInstanceId string `json:"processInstanceId"`
+		}
+		_ = json.Unmarshal([]byte(body), &job)
+		if job.ProcessInstanceId != processInstanceID {
+			return flowable.HandlerSuccess, nil
+		}
+		once.Do(func() { close(handled) })
+		// "integer" with a value the engine cannot convert.
+		return flowable.HandlerSuccess, &flowable.HandlerResult{
+			Variables: []flowable.HandlerVariable{{Name: "bad", Type: "integer", Value: "not-a-number"}},
+		}
+	})
+	defer func() { _ = sub.Unsubscribe() }()
+
+	select {
+	case <-handled:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the job was never handled")
+	}
+
+	// Wait for the refusal to be reported and the failure to land.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(reported)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = sub.Unsubscribe()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) == 0 {
+		t.Fatal("the refused result was never reported")
+	}
+	if reported[0].Status != 400 {
+		t.Errorf("reported status = %d, want 400", reported[0].Status)
+	}
+
+	job := externalJobForInstance(t, processInstanceID)
+	if job == nil {
+		t.Fatal("the job disappeared")
+	}
+	retries, _ := job["retries"].(float64)
+	if retries >= 3 {
+		t.Errorf("retries = %.0f, want fewer than 3: the refused result did not use one up", retries)
+	}
+	if owner, _ := job["lockOwner"].(string); owner != "" {
+		t.Errorf("lockOwner = %q, want the lock released", owner)
+	}
+	t.Logf("refused result -> retries now %.0f, lock released", retries)
+}
+
+// externalJobForInstance returns the external worker job for a process
+// instance, or nil if there is none.
+func externalJobForInstance(t *testing.T, processInstanceID string) map[string]interface{} {
+	t.Helper()
+	status, body := doRequest(t, "GET", baseURL+"/external-job-api/jobs?size=100", nil, "")
+	if status != 200 {
+		t.Fatalf("listing jobs: status %d", status)
+	}
+	var result struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("parsing jobs: %v", err)
+	}
+	for _, j := range result.Data {
+		if pid, _ := j["processInstanceId"].(string); pid == processInstanceID {
+			return j
+		}
+	}
+	return nil
+}
+
+// TestDeliberateFailureRecordsItsReason checks what Flowable is actually left
+// with when a handler fails a job on purpose. Sending only an error code leaves
+// the job with no exception message at all, so whoever looks at it later has
+// nothing to go on.
+func TestDeliberateFailureRecordsItsReason(t *testing.T) {
+	if os.Getenv("FLOWABLE_LIVE") == "" {
+		t.Skip("set FLOWABLE_LIVE=1 (and FLOWABLE_URL if not the default) to run against a live engine")
+	}
+
+	deploymentID := deployProcess(t, "externalWorkerProcess.bpmn")
+	defer deleteDeployment(t, deploymentID)
+	defID := getProcessDefinitionID(t, deploymentID)
+	processInstanceID := startProcess(t, defID)
+	defer terminateProcess(t, processInstanceID)
+
+	handled := make(chan struct{})
+	var once sync.Once
+	retries := 1
+
+	sub := flowable.SubscribeWithOptions(flowable.SubscribeOptions{
+		URL: baseURL, Topic: "myTopic", ScopeType: "bpmn",
+		WorkerId: "live-failure-worker", LockDuration: "PT5M",
+		NumberOfTasks: 1, NumberOfRetries: 5,
+		PollingInterval: 500 * time.Millisecond, ShutdownTimeout: 30 * time.Second,
+	}, func(status int, body string) (flowable.HandlerStatus, *flowable.HandlerResult) {
+		var job struct {
+			ProcessInstanceId string `json:"processInstanceId"`
+		}
+		_ = json.Unmarshal([]byte(body), &job)
+		if job.ProcessInstanceId != processInstanceID {
+			return flowable.HandlerSuccess, nil
+		}
+		once.Do(func() { close(handled) })
+		return flowable.HandlerFail, &flowable.HandlerResult{
+			ErrorMessage: "order service unreachable",
+			ErrorDetails: "dial tcp: i/o timeout",
+			Retries:      &retries,
+		}
+	})
+	defer func() { _ = sub.Unsubscribe() }()
+
+	select {
+	case <-handled:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the job was never handled")
+	}
+	_ = sub.Unsubscribe()
+
+	var job map[string]interface{}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		job = externalJobForInstance(t, processInstanceID)
+		if job != nil {
+			if msg, _ := job["exceptionMessage"].(string); msg != "" {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if job == nil {
+		t.Fatal("the job disappeared")
+	}
+
+	if msg, _ := job["exceptionMessage"].(string); msg != "order service unreachable" {
+		t.Errorf("exceptionMessage = %q, want the reason the handler gave", msg)
+	}
+	if got, _ := job["retries"].(float64); got != 1 {
+		t.Errorf("retries = %.0f, want 1: the handler asked for that many", got)
+	}
+	t.Logf("deliberate failure -> exceptionMessage=%q retries=%v",
+		job["exceptionMessage"], job["retries"])
+}
